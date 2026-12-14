@@ -192,3 +192,363 @@ def test_pack_binder_regex_redos_benchmark(binder):
         binder.classify_query_intent(adv)
         op_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
         assert op_ms < 100.0, f"Binder entity/intent extraction took {op_ms:.2f}ms (> 100ms ceiling)"
+
+
+def test_classify_query_intent_system1_probabilities_and_distribution(binder, monkeypatch):
+    calls = []
+
+    def mock_http_post(url, payload, timeout_s):
+        calls.append((url, payload, timeout_s))
+        return {
+            "model": "vllm-d3:q4_k_m",
+            "answers": {
+                "decision": {
+                    "choice": "EMPLOYMENT_LABOR",
+                    "probabilities": {
+                        "EMPLOYMENT_LABOR": 0.93,
+                        "COMMERCIAL_CONTRACTS": 0.05,
+                        "OUT_OF_SCOPE": 0.02,
+                    },
+                }
+            },
+            "usage": {"input_tokens": 94, "output_tokens": 0},
+        }
+
+    monkeypatch.delenv("SYSTEM_ONE_URL", raising=False)
+    monkeypatch.setenv("LLAMA_FIRST_CHAIR_URL", "http://127.0.0.1:18080")
+    monkeypatch.setenv("SYSTEM_ONE_MODEL", "vllm-d3:q4_k_m")
+
+    res = binder.classify_query_intent(
+        "Can an employer require off-the-clock uniform maintenance without pay?",
+        use_system1_llm=True,
+        http_post=mock_http_post,
+    )
+    assert len(calls) == 1
+    assert calls[0][0] == "http://127.0.0.1:18080/v1/systemone"
+    assert calls[0][1]["model"] == "vllm-d3:q4_k_m"
+    assert res["mode"] == "systemone"
+    assert res["choice"] == "EMPLOYMENT_LABOR"
+    assert res["confidence"] == 0.93
+    assert res["probabilities"]["EMPLOYMENT_LABOR"] == 0.93
+    assert res["distribution"] == res["probabilities"]
+    assert len(res["probabilities"]) == 12
+
+
+def test_classify_legal_intake_system_one_single_pass(binder):
+    calls = []
+
+    def mock_costa_hawkins_post(url, payload, timeout_s):
+        calls.append((url, payload, timeout_s))
+        return {
+            "model": "vllm-d3:q4_k_m",
+            "answers": {
+                "domain_intent": {
+                    "choice": "TENANCY",
+                    "probabilities": {
+                        "TENANCY": 0.97,
+                        "COMMERCIAL_CONTRACTS": 0.02,
+                        "OUT_OF_SCOPE": 0.01,
+                    },
+                },
+                "preemption_signal": {
+                    "choice": "costa_hawkins_exempt_unit",
+                    "probabilities": {
+                        "costa_hawkins_exempt_unit": 1.04,  # slightly >1.0 float rounding -> clamped to 1.0
+                        "municipal_rent_control": -0.02,    # slightly <0.0 -> clamped to 0.0
+                    },
+                },
+                "requires_municipal_ordinance": {
+                    "noul": 0.89,
+                },
+            },
+            "usage": {"input_tokens": 182, "output_tokens": 0},
+        }
+
+    res = binder.classify_legal_intake_system_one(
+        "Is a single-family home built in 2004 in Oakland exempt from local rent increase caps?",
+        context={"municipality": "Oakland", "state": "CA"},
+        endpoint="http://127.0.0.1:18080",
+        http_post=mock_costa_hawkins_post,
+    )
+
+    # Verify single forward pass over all 3 typed questions with 0 output tokens
+    assert len(calls) == 1
+    url, payload, _ = calls[0]
+    assert url == "http://127.0.0.1:18080/v1/systemone"
+    assert set(payload["questions"].keys()) == {
+        "domain_intent",
+        "preemption_signal",
+        "requires_municipal_ordinance",
+    }
+    assert payload["questions"]["domain_intent"]["type"] == "choice"
+    assert set(payload["questions"]["domain_intent"]["criteria"].keys()) == set(PackBinder.CANONICAL_INTENTS)
+    assert len(payload["questions"]["domain_intent"]["criteria"]) == 12
+    assert payload["questions"]["preemption_signal"]["type"] == "choice"
+    assert set(payload["questions"]["preemption_signal"]["criteria"].keys()) == {
+        "costa_hawkins_exempt_unit",
+        "owner_move_in",
+        "ellis_act_withdrawal",
+        "statewide_ab1482",
+        "municipal_rent_control",
+        "non_tenancy",
+    }
+    assert payload["questions"]["requires_municipal_ordinance"] == {
+        "type": "noul",
+        "instructions": (
+            "Does answering this legal query require binding a specific city/municipal ordinance "
+            "(such as SF, Oakland, Berkeley, LA, Santa Monica, or San Jose) rather than statewide statute alone?"
+        ),
+    }
+
+    assert res["ok"] is True
+    assert res["mode"] == "systemone"
+    assert res["domain_intent"] == "TENANCY"
+    assert res["domain_confidence"] == 0.97
+    assert res["domain_probabilities"]["TENANCY"] == 0.97
+    assert len(res["domain_probabilities"]) == 12
+    assert res["preemption_signal"] == "costa_hawkins_exempt_unit"
+    assert res["preemption_confidence"] == 1.0
+    assert res["preemption_probabilities"]["costa_hawkins_exempt_unit"] == 1.0
+    assert res["preemption_probabilities"]["municipal_rent_control"] == 0.0
+    assert res["requires_municipal_ordinance_prob"] == 0.89
+    assert res["requires_municipal_ordinance"] is True
+    assert res["usage"] == {"input_tokens": 182, "output_tokens": 0}
+
+    # Verify OMI preemption signal in a single pass
+    def mock_omi_post(u, p, t):
+        return {
+            "model": "vllm-d3:q4_k_m",
+            "answers": {
+                "domain_intent": {"choice": "TENANCY", "probabilities": {"TENANCY": 0.98}},
+                "preemption_signal": {"choice": "owner_move_in", "probabilities": {"owner_move_in": 0.95}},
+                "requires_municipal_ordinance": {"noul": 0.96},
+            },
+            "usage": {"input_tokens": 160, "output_tokens": 0},
+        }
+
+    omi_res = binder.classify_legal_intake_system_one(
+        "What ownership percentage is required for an OMI eviction in Berkeley?",
+        http_post=mock_omi_post,
+    )
+    assert omi_res["mode"] == "systemone"
+    assert omi_res["preemption_signal"] == "owner_move_in"
+    assert omi_res["preemption_confidence"] == 0.95
+    assert omi_res["requires_municipal_ordinance_prob"] == 0.96
+    assert omi_res["usage"]["output_tokens"] == 0
+
+
+def test_classify_legal_intake_system_one_malformed_rejection_and_offline_fallback(binder, monkeypatch):
+    import src.binder as binder_mod
+
+    valid_domain = {"choice": "TENANCY", "probabilities": {"TENANCY": 0.95}}
+    valid_preemp = {"choice": "owner_move_in", "probabilities": {"owner_move_in": 0.91}}
+    valid_noul = {"noul": 0.88}
+
+    malformed_payloads = [
+        # 1. Boolean in choice probabilities (must reject bool masquerading as int)
+        {
+            "answers": {
+                "domain_intent": {"choice": "TENANCY", "probabilities": {"TENANCY": True}},
+                "preemption_signal": valid_preemp,
+                "requires_municipal_ordinance": valid_noul,
+            }
+        },
+        # 2. Boolean in noul answer
+        {
+            "answers": {
+                "domain_intent": valid_domain,
+                "preemption_signal": valid_preemp,
+                "requires_municipal_ordinance": {"noul": False},
+            }
+        },
+        # 3. NaN probability
+        {
+            "answers": {
+                "domain_intent": {"choice": "TENANCY", "probabilities": {"TENANCY": float("nan")}},
+                "preemption_signal": valid_preemp,
+                "requires_municipal_ordinance": valid_noul,
+            }
+        },
+        # 4. Out-of-set domain choice
+        {
+            "answers": {
+                "domain_intent": {"choice": "FEDERAL_ADMIRALTY", "probabilities": {"FEDERAL_ADMIRALTY": 0.9}},
+                "preemption_signal": valid_preemp,
+                "requires_municipal_ordinance": valid_noul,
+            }
+        },
+        # 5. Out-of-set preemption probability key
+        {
+            "answers": {
+                "domain_intent": valid_domain,
+                "preemption_signal": {
+                    "choice": "owner_move_in",
+                    "probabilities": {"owner_move_in": 0.8, "invented_signal": 0.2},
+                },
+                "requires_municipal_ordinance": valid_noul,
+            }
+        },
+        # 6. Non-dict probabilities / missing noul
+        {
+            "answers": {
+                "domain_intent": {"choice": "TENANCY", "probabilities": [0.9, 0.1]},
+                "preemption_signal": valid_preemp,
+                "requires_municipal_ordinance": "yes",
+            }
+        },
+        # 7. Non-zero output_tokens violation
+        {
+            "answers": {
+                "domain_intent": valid_domain,
+                "preemption_signal": valid_preemp,
+                "requires_municipal_ordinance": valid_noul,
+            },
+            "usage": {"input_tokens": 100, "output_tokens": 12},
+        },
+    ]
+
+    query = "Is my post-1995 single-family home in Oakland exempt under Costa-Hawkins 1954.52?"
+    for bad in malformed_payloads:
+        res = binder.classify_legal_intake_system_one(query, http_post=lambda u, p, t, b=bad: b)
+        assert res["mode"] == "deterministic_fallback"
+        assert res["domain_intent"] == "TENANCY"
+        assert res["preemption_signal"] == "costa_hawkins_exempt_unit"
+        assert res["usage"]["output_tokens"] == 0
+
+    # Endpoint exception degrades cleanly
+    def raising_post(u, p, t):
+        raise ConnectionError("System-1 endpoint unreachable")
+
+    err_res = binder.classify_legal_intake_system_one(query, http_post=raising_post)
+    assert err_res["mode"] == "deterministic_fallback"
+    assert err_res["domain_intent"] == "TENANCY"
+
+    # CI=true without http_post bypasses network and degrades cleanly
+    monkeypatch.setenv("CI", "true")
+    ci_res = binder.classify_legal_intake_system_one(query)
+    assert ci_res["mode"] == "deterministic_fallback"
+    assert ci_res["domain_intent"] == "TENANCY"
+
+    # system_one unavailable (ImportError fallback = None) degrades cleanly
+    monkeypatch.setenv("CI", "false")
+    monkeypatch.setattr(binder_mod, "system_one", None)
+    no_lib_res = binder.classify_legal_intake_system_one(query, http_post=lambda u, p, t: {})
+    assert no_lib_res["mode"] == "deterministic_fallback"
+    assert no_lib_res["domain_intent"] == "TENANCY"
+
+
+def test_decide_pack_routing_system1_never_overrides_deterministic_refusal_gates(binder):
+    def high_conf_tenancy_post(url, payload, timeout_s):
+        return {
+            "model": "vllm-d3:q4_k_m",
+            "answers": {
+                "domain_intent": {
+                    "choice": "TENANCY",
+                    "probabilities": {"TENANCY": 0.99, "OUT_OF_SCOPE": 0.01},
+                },
+                "preemption_signal": {
+                    "choice": "owner_move_in",
+                    "probabilities": {"owner_move_in": 0.99, "municipal_rent_control": 0.01},
+                },
+                "requires_municipal_ordinance": {"noul": 0.99},
+            },
+            "usage": {"input_tokens": 150, "output_tokens": 0},
+        }
+
+    # 1. Multi-city cross-trap MUST still refuse with REFUSED_AMBIGUOUS even at 0.99 System-1 confidence
+    multi_city = binder.decide_pack_routing(
+        "Can an owner move-in in Los Angeles use the 36-month San Francisco rule?",
+        use_system1_llm=True,
+        http_post=high_conf_tenancy_post,
+    )
+    assert multi_city["status"] == "REFUSED_AMBIGUOUS"
+    assert multi_city["confident_route"] is False
+    assert multi_city["confidence"] == 0.99
+    assert multi_city["preemption_signal"] == "owner_move_in"
+    assert multi_city["requires_municipal_ordinance_prob"] == 0.99
+    assert "Ambiguous jurisdiction" in multi_city["refusal_reason"]
+
+    # 2. Missing-municipality tenancy MUST still refuse with REFUSED_AMBIGUOUS even at 0.99 confidence
+    missing_city = binder.decide_pack_routing(
+        "Can my landlord evict me without notice for a material breach?",
+        use_system1_llm=True,
+        http_post=high_conf_tenancy_post,
+    )
+    assert missing_city["status"] == "REFUSED_AMBIGUOUS"
+    assert missing_city["confident_route"] is False
+    assert "without governing municipality" in missing_city["refusal_reason"]
+
+    # Paraphrased missing-city tenancy (no literal 'eviction'/'landlord' keyword) ALSO refuses with REFUSED_AMBIGUOUS
+    paraphrased_missing_city = binder.decide_pack_routing(
+        "What relocation payment applies to an OMI on a residential duplex?",
+        use_system1_llm=True,
+        http_post=high_conf_tenancy_post,
+    )
+    assert paraphrased_missing_city["status"] == "REFUSED_AMBIGUOUS"
+    assert paraphrased_missing_city["confident_route"] is False
+
+    # 3. Coverage exclusions MUST still refuse with REFUSED_OUT_OF_SCOPE even if System-1 returns 0.99 confidence
+    def high_conf_commercial_post(url, payload, timeout_s):
+        return {
+            "model": "vllm-d3:q4_k_m",
+            "answers": {
+                "domain_intent": {
+                    "choice": "COMMERCIAL_CONTRACTS",
+                    "probabilities": {"COMMERCIAL_CONTRACTS": 0.99, "TENANCY": 0.01},
+                },
+                "preemption_signal": {
+                    "choice": "non_tenancy",
+                    "probabilities": {"non_tenancy": 0.99, "municipal_rent_control": 0.01},
+                },
+                "requires_municipal_ordinance": {"noul": 0.02},
+            },
+            "usage": {"input_tokens": 145, "output_tokens": 0},
+        }
+
+    excluded = binder.decide_pack_routing(
+        "How do I evict a commercial lease tenant in Oakland?",
+        use_system1_llm=True,
+        http_post=high_conf_commercial_post,
+    )
+    assert excluded["status"] == "REFUSED_OUT_OF_SCOPE"
+    assert excluded["confident_route"] is False
+    assert "explicitly excluded" in excluded["refusal_reason"]
+
+    # 4. Temporal pre-effective date MUST still refuse with REFUSED_STALE_OR_PRE_EFFECTIVE at 0.99 confidence
+    stale = binder.decide_pack_routing(
+        "What was the security deposit cap in Oakland as of 2022-01-01?",
+        context={"as_of_date": "2022-01-01"},
+        use_system1_llm=True,
+        http_post=high_conf_tenancy_post,
+    )
+    assert stale["status"] == "REFUSED_STALE_OR_PRE_EFFECTIVE"
+    assert stale["confident_route"] is False
+
+    # 5. Valid in-scope query binds cleanly and surfaces preemption_signal + requires_municipal_ordinance_prob
+    def high_conf_costa_post(url, payload, timeout_s):
+        return {
+            "model": "vllm-d3:q4_k_m",
+            "answers": {
+                "domain_intent": {"choice": "TENANCY", "probabilities": {"TENANCY": 0.98}},
+                "preemption_signal": {
+                    "choice": "costa_hawkins_exempt_unit",
+                    "probabilities": {"costa_hawkins_exempt_unit": 0.94},
+                },
+                "requires_municipal_ordinance": {"noul": 0.91},
+            },
+            "usage": {"input_tokens": 152, "output_tokens": 0},
+        }
+
+    valid = binder.decide_pack_routing(
+        "Does Costa-Hawkins exempt a single-family home in Oakland from OMC rent increase caps?",
+        use_system1_llm=True,
+        http_post=high_conf_costa_post,
+    )
+    assert valid["status"] == "BOUND"
+    assert valid["confident_route"] is True
+    assert valid["primary_pack_id"] == "ca_oakland_pack_v1"
+    assert valid["decision_mode"] == "systemone"
+    assert valid["preemption_signal"] == "costa_hawkins_exempt_unit"
+    assert valid["requires_municipal_ordinance_prob"] == 0.91
+    assert any("Costa-Hawkins" in j for j in valid["join_plan"])
+
